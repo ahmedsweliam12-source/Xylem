@@ -205,15 +205,51 @@
       if (!raw) return [];
       return raw.split(/[\n,\s]+/).map(s => s.trim()).filter(s => s.startsWith("http"));
     }
+    /* JotForm → Google Drive integration folder ("Xylem system for Patient
+       registration", shared Anyone-with-the-link). The sheet still contains
+       the original JotForm upload URL, and JotForm requires login to view
+       uploads, so the <img> gets a login page. We therefore list this Drive
+       folder and map each JotForm filename to its Drive copy.
+       REQUIRES: Google Drive API enabled in the xylem-syestem Google Cloud
+       project, and the browser API key allowed to use it. */
+    const DRIVE_UPLOADS_FOLDER_ID = "1yT6sxWpezRpmcEen_hZUdLnxBOUcZvb2";
+    let driveMapCache = { at: 0, map: null };
+    async function fetchDriveImageMap() {
+      if (driveMapCache.map && Date.now() - driveMapCache.at < 60000) return driveMapCache.map;
+      const map = {};
+      try {
+        let pageToken = "";
+        do {
+          const q = encodeURIComponent(`'${DRIVE_UPLOADS_FOLDER_ID}' in parents and trashed=false`);
+          const fields = encodeURIComponent("nextPageToken,files(id,name,createdTime,mimeType)");
+          const res = await fetch(`https://www.googleapis.com/drive/v3/files?q=${q}&fields=${fields}&pageSize=1000&orderBy=createdTime&key=${FIREBASE_CONFIG.apiKey}${pageToken ? "&pageToken=" + encodeURIComponent(pageToken) : ""}`);
+          if (!res.ok) throw new Error("Drive list " + res.status);
+          const data = await res.json();
+          (data.files || []).forEach(f => {
+            if (f.mimeType && !f.mimeType.startsWith("image/")) return;
+            // Keep the newest file per filename (orderBy is oldest first).
+            map[f.name.toLowerCase()] = f.id;
+          });
+          pageToken = data.nextPageToken || "";
+        } while (pageToken);
+      } catch (e) { console.error("Drive image map failed:", e); }
+      driveMapCache = { at: Date.now(), map };
+      return map;
+    }
     /* Turn a sheet link into something an <img> can display. */
-    function proxyImg(url) {
+    function proxyImg(url, driveMap) {
       if (!url) return url;
-      // Google Drive (Google Forms uploads): open?id=… / file/d/…/view aren't images —
+      // Google Drive: open?id=… / file/d/…/view aren't images —
       // use Drive's thumbnail endpoint instead. The file must be shared "Anyone with the link".
       const drive = url.match(/(?:drive|docs)\.google\.com\/(?:open\?id=|file\/d\/|uc\?(?:export=\w+&)?id=)([\w-]+)/) || url.match(/drive\.usercontent\.google\.com\/download\?id=([\w-]+)/);
       if (drive) return `https://drive.google.com/thumbnail?id=${drive[1]}&sz=w1600`;
-      // JotForm: load directly (the old allorigins proxy was unreliable and sent
-      // patient images through a third-party server).
+      // JotForm upload URL → same filename in the Drive integration folder.
+      if (/jotform\.com\/uploads\//i.test(url) && driveMap) {
+        let name = "";
+        try { name = decodeURIComponent(url.split("?")[0].split("/").pop() || ""); } catch (e) {}
+        const id = name && driveMap[name.toLowerCase()];
+        if (id) return `https://drive.google.com/thumbnail?id=${id}&sz=w1600`;
+      }
       return url;
     }
     /* Short, Firebase-safe hash so each patient keeps the same ID
@@ -223,7 +259,7 @@
       for (let i = 0; i < s.length; i++) h = ((h << 5) + h + s.charCodeAt(i)) | 0;
       return (h >>> 0).toString(36).toUpperCase();
     }
-    function csvToPatients(rows) {
+    function csvToPatients(rows, driveMap) {
       const headers = rows[0].map(h => h.toLowerCase().trim());
       const get = (row, ...keys) => {
         for (const k of keys) { const i = headers.findIndex(h => h.includes(k)); if (i !== -1 && row[i]) return row[i].trim(); }
@@ -240,7 +276,7 @@
             // (e.g. renamed/Arabic form questions), but never the edit link.
             const looksImg = /drive\.google\.com|drive\.usercontent\.google\.com|jotform\.com\/uploads|\.(jpe?g|png|gif|webp|bmp)(\?|$)/i.test(url);
             if ((isImg || looksImg) && !url.includes("/edit/")) {
-              const p = proxyImg(url);
+              const p = proxyImg(url, driveMap);
               if (!images.includes(p)) images.push(p);
             }
           });
@@ -642,7 +678,8 @@
           const text = await res.text();
           const rows = parseCSV(text);
           if (rows.length > 1) {
-            const fresh = csvToPatients(rows);
+            const driveMap = await fetchDriveImageMap();
+            const fresh = csvToPatients(rows, driveMap);
             const merged = fresh.map(p => assignmentsRef.current[p.id] ? { ...p, ...assignmentsRef.current[p.id] } : p);
             setPatients(merged);
             setSyncTime(new Date()); setSheetConnected(true);
