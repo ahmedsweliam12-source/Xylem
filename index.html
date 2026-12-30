@@ -7,6 +7,8 @@
   <script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.23.2/babel.min.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/10.7.1/firebase-app-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/10.7.1/firebase-auth-compat.js"></script>
   <link href="https://fonts.googleapis.com/css2?family=Syne:wght@400;600;700;800&family=DM+Sans:wght@300;400;500;600&display=swap" rel="stylesheet" />
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; }
@@ -146,6 +148,38 @@
     // 4. Paste it below, replacing the placeholder
     const FIREBASE_URL = "https://xylem-syestem-default-rtdb.europe-west1.firebasedatabase.app";
     const FB_READY = FIREBASE_URL && !FIREBASE_URL.includes("YOUR_FIREBASE");
+
+    /* ── FIREBASE AUTH CONFIG ─────────────────────────────────────────────────
+       One-time setup in Firebase Console (project: xylem-syestem):
+       1. Build → Authentication → Get started → enable Email/Password.
+       2. Authentication → Users → Add user (create each account yourself;
+          there is intentionally NO public sign-up on this page).
+       3. Project settings → Your apps → Add app → Web (</>) → copy the
+          apiKey from the config it shows and paste it below.
+       4. Realtime Database → Rules → require login, e.g.
+            { "rules": { ".read": "auth != null", ".write": "auth != null" } }
+       Until the apiKey is pasted, the site shows a setup screen and no
+       patient data is loaded or displayed. */
+    const FIREBASE_CONFIG = {
+      apiKey: "PASTE_FIREBASE_WEB_API_KEY",
+      authDomain: "xylem-syestem.firebaseapp.com",
+      databaseURL: FIREBASE_URL,
+      projectId: "xylem-syestem"
+    };
+    const AUTH_CONFIGURED = FIREBASE_CONFIG.apiKey && !FIREBASE_CONFIG.apiKey.includes("PASTE_");
+    if (AUTH_CONFIGURED && window.firebase && !firebase.apps.length) {
+      firebase.initializeApp(FIREBASE_CONFIG);
+    }
+
+    /* Authenticated Realtime Database REST call: attaches the signed-in
+       user's ID token so database rules requiring auth != null pass. */
+    async function fbFetch(path, options) {
+      const user = window.firebase && firebase.apps.length ? firebase.auth().currentUser : null;
+      if (!user) throw new Error("Not signed in");
+      const token = await user.getIdToken();
+      const sep = path.includes("?") ? "&" : "?";
+      return fetch(`${FIREBASE_URL}${path}${sep}auth=${encodeURIComponent(token)}`, options);
+    }
 
     /* ── HELPERS ────────────────────────────────────────────────────────────── */
     /* Proper CSV parser: handles cells that contain line breaks (e.g. several
@@ -503,7 +537,7 @@
     }
 
     /* ── MAIN APP ───────────────────────────────────────────────────────────── */
-    function XylemSystem() {
+    function XylemSystem({ user, onLogout }) {
       const [patients, setPatients] = useState(DEMO);
       const [dept, setDept] = useState("All");
       const [search, setSearch] = useState("");
@@ -535,7 +569,7 @@
       const pushAssignment = async (id, data) => {
         if (!FB_READY) return;
         try {
-          await fetch(`${FIREBASE_URL}/assignments/${id}.json`, {
+          await fbFetch(`/assignments/${id}.json`, {
             method: "PUT",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify(data)
@@ -547,7 +581,7 @@
       const fetchAssignments = useCallback(async () => {
         if (!FB_READY) return;
         try {
-          const res = await fetch(`${FIREBASE_URL}/assignments.json?t=` + Date.now());
+          const res = await fbFetch(`/assignments.json?t=` + Date.now());
           const data = await res.json();
           if (data && typeof data === "object") {
             assignmentsRef.current = data;
@@ -563,20 +597,20 @@
         if (!FB_READY || migratedRef.current) return;
         migratedRef.current = true;
         try {
-          const flag = await (await fetch(`${FIREBASE_URL}/meta/stableIds.json`)).json();
+          const flag = await (await fbFetch(`/meta/stableIds.json`)).json();
           if (flag) return;
-          const all = (await (await fetch(`${FIREBASE_URL}/assignments.json`)).json()) || {};
+          const all = (await (await fbFetch(`/assignments.json`)).json()) || {};
           const updates = {};
           fresh.forEach(p => {
             const old = all[p.legacyId];
             if (old && old.status === "assigned" && !all[p.id]) updates[p.id] = old;
           });
           if (Object.keys(updates).length) {
-            await fetch(`${FIREBASE_URL}/assignments.json`, {
+            await fbFetch(`/assignments.json`, {
               method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify(updates)
             });
           }
-          await fetch(`${FIREBASE_URL}/meta/stableIds.json`, {
+          await fbFetch(`/meta/stableIds.json`, {
             method: "PUT", headers: { "Content-Type": "application/json" }, body: "true"
           });
           fetchAssignments();
@@ -626,7 +660,7 @@
         let current = null;
         if (FB_READY) {
           try {
-            const res = await fetch(`${FIREBASE_URL}/assignments/${id}.json?t=` + Date.now());
+            const res = await fbFetch(`/assignments/${id}.json?t=` + Date.now());
             current = await res.json();
           } catch(e) { console.error("Firebase check error:", e); }
         }
@@ -683,11 +717,15 @@
                 <div style={{fontSize:9,color:"rgba(10,32,48,0.35)",letterSpacing:"2px",textTransform:"uppercase"}}>Patient Management</div>
               </div>
             </div>
+            <div style={{display:"flex",alignItems:"center",gap:8}}>
             <div style={{display:"flex",alignItems:"center",gap:7,padding:"6px 14px",borderRadius:20,background:"rgba(43,188,212,0.07)",border:"1px solid rgba(43,188,212,0.18)",fontSize:12}}>
               <div style={{width:7,height:7,borderRadius:"50%",background:syncing?"#f0a030":"#2bbcd4",animation:"glow 2s infinite"}}/>
               <span style={{color:"rgba(10,32,48,0.45)",fontWeight:500}}>
                 {syncing ? "Syncing…" : syncTime ? `Synced ${syncTime.toLocaleTimeString([],{hour:"2-digit",minute:"2-digit"})}` : "Live Sync"}
               </span>
+            </div>
+            <span style={{fontSize:12,color:"rgba(10,32,48,0.45)",fontWeight:500,maxWidth:180,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{user && user.email}</span>
+            <button onClick={onLogout} style={{padding:"6px 14px",borderRadius:20,background:"rgba(200,50,50,0.06)",border:"1px solid rgba(200,50,50,0.22)",color:"#c44030",fontSize:12,fontWeight:700,cursor:"pointer",fontFamily:"inherit"}}>Logout</button>
             </div>
           </header>
 
@@ -778,7 +816,93 @@
       );
     }
 
-    ReactDOM.createRoot(document.getElementById("root")).render(<XylemSystem/>);
+    /* ── LOGIN GATE ───────────────────────────────────────────────────────────
+       XylemSystem (and therefore all patient data, the Google Sheet fetch
+       and Firebase polling) only mounts after Firebase Auth confirms a
+       signed-in user. Before that, only this login screen exists. */
+    function LoginScreen() {
+      const [email, setEmail] = useState("");
+      const [password, setPassword] = useState("");
+      const [error, setError] = useState("");
+      const [busy, setBusy] = useState(false);
+
+      const submit = async (e) => {
+        e.preventDefault();
+        setError(""); setBusy(true);
+        try {
+          await firebase.auth().signInWithEmailAndPassword(email.trim(), password);
+          // onAuthStateChanged in AuthGate swaps to the app automatically.
+        } catch (err) {
+          const code = (err && err.code) || "";
+          setError(
+            code.includes("invalid-credential") || code.includes("wrong-password") || code.includes("user-not-found")
+              ? "Wrong email or password."
+              : code.includes("invalid-email") ? "Enter a valid email address."
+              : code.includes("too-many-requests") ? "Too many attempts. Wait a bit and try again."
+              : code.includes("network") ? "Network error. Check your connection and try again."
+              : "Could not sign in. Try again."
+          );
+          setBusy(false);
+        }
+      };
+
+      return (
+        <div style={{minHeight:"100vh",display:"flex",alignItems:"center",justifyContent:"center",padding:20,background:"linear-gradient(160deg,#f5feff 0%,#e8f8fc 45%,#f0fbfd 100%)",fontFamily:"'Syne','DM Sans',sans-serif"}}>
+          <form onSubmit={submit} style={{width:"100%",maxWidth:380,background:"rgba(255,255,255,0.95)",border:"1.5px solid rgba(43,188,212,0.22)",borderRadius:24,padding:"36px 32px",boxShadow:"0 12px 40px rgba(43,188,212,0.16)",animation:"slideUp 0.4s ease"}}>
+            <div style={{textAlign:"center",marginBottom:24}}>
+              <div style={{fontSize:40,marginBottom:8}}>🦷</div>
+              <div style={{fontSize:24,fontWeight:800,letterSpacing:"-0.5px",background:"linear-gradient(135deg,#0e9ab5,#2bbcd4,#1a8fa8)",WebkitBackgroundClip:"text",WebkitTextFillColor:"transparent"}}>Xylem System</div>
+              <div style={{fontSize:10,color:"rgba(10,32,48,0.35)",letterSpacing:"2px",textTransform:"uppercase",marginTop:4}}>Patient Management — Sign in</div>
+            </div>
+            {!AUTH_CONFIGURED ? (
+              <div style={{fontSize:13,lineHeight:1.7,color:"#8a5a00",background:"rgba(176,122,0,0.07)",border:"1px solid rgba(176,122,0,0.25)",borderRadius:12,padding:"14px 16px"}}>
+                <strong>Login is not configured yet.</strong><br/>
+                In Firebase Console: enable Authentication → Email/Password,
+                add a Web app in Project settings, then paste its
+                <em> apiKey </em> into <code>FIREBASE_CONFIG</code> in index.html.
+                Patient data stays hidden until then.
+              </div>
+            ) : (
+              <>
+                <label style={{display:"block",fontSize:11,fontWeight:700,letterSpacing:"1px",textTransform:"uppercase",color:"rgba(10,32,48,0.45)",marginBottom:6}}>Email</label>
+                <input type="email" required autoComplete="email" value={email} onChange={e=>setEmail(e.target.value)} placeholder="you@example.com"
+                  style={{width:"100%",padding:"11px 14px",borderRadius:12,border:"1.5px solid rgba(43,188,212,0.25)",background:"#fff",color:"#0a2030",fontSize:14,fontFamily:"inherit",marginBottom:14}}/>
+                <label style={{display:"block",fontSize:11,fontWeight:700,letterSpacing:"1px",textTransform:"uppercase",color:"rgba(10,32,48,0.45)",marginBottom:6}}>Password</label>
+                <input type="password" required autoComplete="current-password" value={password} onChange={e=>setPassword(e.target.value)} placeholder="••••••••"
+                  style={{width:"100%",padding:"11px 14px",borderRadius:12,border:"1.5px solid rgba(43,188,212,0.25)",background:"#fff",color:"#0a2030",fontSize:14,fontFamily:"inherit",marginBottom:16}}/>
+                {error && <div style={{fontSize:13,color:"#c44030",background:"rgba(200,50,50,0.06)",border:"1px solid rgba(200,50,50,0.2)",borderRadius:10,padding:"10px 12px",marginBottom:14}}>{error}</div>}
+                <button type="submit" disabled={busy}
+                  style={{width:"100%",padding:"12px",borderRadius:12,border:"none",background:busy?"rgba(43,188,212,0.45)":"linear-gradient(135deg,#0e9ab5,#2bbcd4)",color:"#fff",fontSize:14,fontWeight:800,letterSpacing:"0.5px",cursor:busy?"default":"pointer",fontFamily:"inherit"}}>
+                  {busy ? "Signing in…" : "Sign in"}
+                </button>
+                <div style={{fontSize:11,color:"rgba(10,32,48,0.35)",textAlign:"center",marginTop:14,lineHeight:1.6}}>
+                  Accounts are created by the admin in Firebase Console.<br/>There is no public sign-up.
+                </div>
+              </>
+            )}
+          </form>
+        </div>
+      );
+    }
+
+    function AuthGate() {
+      const [user, setUser] = useState(undefined); // undefined = checking, null = signed out
+      useEffect(() => {
+        if (!AUTH_CONFIGURED || !window.firebase || !firebase.apps.length) { setUser(null); return; }
+        return firebase.auth().onAuthStateChanged(u => setUser(u || null));
+      }, []);
+      if (user === undefined) {
+        return (
+          <div style={{minHeight:"100vh",display:"flex",alignItems:"center",justifyContent:"center",background:"#f0fbfd",fontFamily:"'Syne','DM Sans',sans-serif",color:"rgba(10,32,48,0.45)",fontSize:14,fontWeight:600}}>
+            Checking sign-in…
+          </div>
+        );
+      }
+      if (!user) return <LoginScreen/>;
+      return <XylemSystem user={user} onLogout={() => firebase.auth().signOut()}/>;
+    }
+
+    ReactDOM.createRoot(document.getElementById("root")).render(<AuthGate/>);
   </script>
 </body>
 </html>
